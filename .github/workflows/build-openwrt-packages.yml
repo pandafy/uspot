@@ -1,0 +1,82 @@
+# Build the checked-out uspot source with the release SDK for each OpenWrt target.
+name: Build OpenWrt packages
+
+on:
+  push:
+    # Feature branches build on pull_request, not on both events.
+    branches: [master, next]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      openwrt_version:
+        description: OpenWrt release matching the firmware on your devices
+        type: string
+        default: '25.12.6'
+        required: true
+
+permissions:
+  contents: read
+
+# Serialize master pushes so cleanup does not race another build's uploads.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && 'master-push' || github.run_id }}
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86-64
+            package_arch: x86_64
+          - target: ramips-mt7621
+            package_arch: mipsel_24kc
+    env:
+      OPENWRT_VERSION: ${{ inputs.openwrt_version || '25.12.6' }}
+    steps:
+      - name: Check out uspot as a local feed package
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          # The OpenWrt feed scanner expects the package Makefile in a subdirectory.
+          path: uspot
+          persist-credentials: false
+
+      - name: Build uspot with the OpenWrt SDK
+        uses: openwrt/gh-action-sdk@7fc2640243284ecc44f4a9c3f749a61746ee02cb # v11
+        env:
+          # The action caches its SDK container by image and tag, not source revision.
+          ARCH: ${{ matrix.target }}-${{ env.OPENWRT_VERSION }}
+          FEEDNAME: uspot_ci
+          # One source Makefile produces uspot, uspot-www, and uspotfilter.
+          PACKAGES: uspot
+          V: s
+
+      - name: Upload uspot packages
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: uspot-openwrt-${{ env.OPENWRT_VERSION }}-${{ matrix.target }}
+          # Only upload the local feed, not dependencies built from other feeds.
+          path: bin/packages/${{ matrix.package_arch }}/uspot_ci/*.apk
+          if-no-files-found: error
+          retention-days: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' && 30 || 7 }}
+
+  prune-master-artifacts:
+    name: Remove superseded master artifacts
+    # Keep the previous packages available if either replacement build fails.
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/master' }}
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Remove packages from older master push runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash .github/workflows/prune-openwrt-artifacts.sh
